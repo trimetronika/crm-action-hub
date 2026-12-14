@@ -1,19 +1,39 @@
-import React, { useState } from 'react';
-import { ArrowUpDown, ChevronLeft, ChevronRight, MoreVertical, Search } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { ArrowUpDown, ChevronLeft, ChevronRight, MessageCircle, Search } from 'lucide-react';
 import { Lead } from './types';
 import { useAutoAnimate } from '@formkit/auto-animate/react';
 
 interface LeadsTableProps {
   leads: Lead[];
   selectedLeads: string[];
-  onToggleSelect: (leadName: string) => void;
+  onToggleSelect: (leadKey: string) => void;
   onSelectAll: (selectAll: boolean) => void;
   onFollowUp: (lead: Lead) => void;
-  onUpdateField: (leadName: string, field: keyof Lead, value: string) => void;
+  onUpdateField: (leadKey: string, field: keyof Lead, value: string) => void;
   requestSort: (key: keyof Lead) => void;
   density?: 'compact' | 'standard' | 'comfortable';
   isLoading?: boolean;
 }
+
+const toWhatsAppUrl = (rawPhone?: string) => {
+  if (!rawPhone) return null;
+  const digits = rawPhone.replace(/\D/g, '');
+  if (digits.length < 8) return null;
+  const normalized = digits.startsWith('0') ? `62${digits.slice(1)}` : digits;
+  return `https://wa.me/${normalized}`;
+};
+
+const getLeadKey = (lead: Lead, fallbackIdx?: number) =>
+  lead.id || `${lead['Nama Perusahaan'] || lead.namaPerusahaan || 'lead'}::${lead.Bulan || ''}::${fallbackIdx ?? ''}`;
+
+const toDateKey = (dateStr?: string) => {
+  if (!dateStr) return '';
+  const match = String(dateStr).match(/^(\d{4}-\d{2}-\d{2})/);
+  if (match) return match[1];
+  const parsed = new Date(dateStr);
+  if (Number.isNaN(parsed.getTime())) return '';
+  return `${parsed.getFullYear()}-${String(parsed.getMonth() + 1).padStart(2, '0')}-${String(parsed.getDate()).padStart(2, '0')}`;
+};
 
 export default function LeadsTable({ 
     leads, 
@@ -30,8 +50,15 @@ export default function LeadsTable({
   const [rowsPerPage, setRowsPerPage] = useState(10);
   const [parent] = useAutoAnimate();
   
-  const totalPages = Math.ceil(leads.length / rowsPerPage);
-  const startIndex = (currentPage - 1) * rowsPerPage;
+  const totalPages = Math.max(1, Math.ceil(leads.length / rowsPerPage));
+  useEffect(() => {
+      if (currentPage > totalPages) {
+          setCurrentPage(1);
+      }
+  }, [leads.length, currentPage, totalPages]);
+
+  const safePage = Math.min(currentPage, totalPages);
+  const startIndex = (safePage - 1) * rowsPerPage;
   const displayedLeads = leads.slice(startIndex, startIndex + rowsPerPage);
 
   const getPadding = () => {
@@ -51,20 +78,19 @@ export default function LeadsTable({
       return "bg-gray-100 text-gray-800 border-gray-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700";
   };
 
-  const isAllDisplayedSelected = displayedLeads.length > 0 && displayedLeads.every(l => selectedLeads.includes(l['Nama Perusahaan']));
+  const isAllDisplayedSelected = displayedLeads.length > 0 && displayedLeads.every((l, i) => selectedLeads.includes(getLeadKey(l, startIndex + i)));
+
+  const now = new Date();
+  const todayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 
   const isOverdue = (dateStr?: string) => {
-      if (!dateStr) return false;
-      const d = new Date(dateStr);
-      d.setHours(23, 59, 59, 999);
-      return d < new Date();
+      const key = toDateKey(dateStr);
+      return Boolean(key) && key < todayKey;
   };
 
   const isToday = (dateStr?: string) => {
-      if (!dateStr) return false;
-      const d = new Date(dateStr);
-      const today = new Date();
-      return d.getDate() === today.getDate() && d.getMonth() === today.getMonth() && d.getFullYear() === today.getFullYear();
+      const key = toDateKey(dateStr);
+      return Boolean(key) && key === todayKey;
   };
 
   return ( <div className="flex flex-col">
@@ -160,6 +186,8 @@ export default function LeadsTable({
               </tr>
             ) : (
               displayedLeads.map((lead, idx) => {
+                const leadKey = getLeadKey(lead, startIndex + idx);
+                const dateValue = toDateKey(lead.NextFollowUpDate);
                 const rowIsOverdue = isOverdue(lead.NextFollowUpDate);
                 const rowIsToday = isToday(lead.NextFollowUpDate);
                 let rowBg = "hover:bg-blue-50 dark:hover:bg-slate-700/80 transition group";
@@ -167,12 +195,12 @@ export default function LeadsTable({
                 else if (rowIsToday) rowBg = "bg-yellow-50 dark:bg-yellow-900/20 hover:bg-yellow-100 dark:hover:bg-yellow-900/40 transition group border-l-2 border-yellow-500";
 
                 return (
-                <tr key={lead['Nama Perusahaan']} className={rowBg}>
+                <tr key={leadKey} className={rowBg}>
                   <td className={`${pClass} text-center`}>
                     <input 
                         type="checkbox" 
-                        checked={selectedLeads.includes(lead['Nama Perusahaan'])}
-                        onChange={() => onToggleSelect(lead['Nama Perusahaan'])}
+                        checked={selectedLeads.includes(leadKey)}
+                        onChange={() => onToggleSelect(leadKey)}
                         className="rounded border-gray-300 dark:border-slate-600 dark:bg-slate-700" 
                     />
                   </td>
@@ -181,19 +209,32 @@ export default function LeadsTable({
                   <td className={`${pClass} font-bold text-gray-900 dark:text-slate-100`}>{lead['Nama Perusahaan']}</td>
                   <td className={`${pClass}`}>
                       <div className="font-semibold text-gray-800 dark:text-slate-200">{lead.PIC || '-'}</div>
-                      <div className="text-xs text-gray-500 dark:text-slate-400 tabular-nums">{lead.Telepon}</div>
+                      {toWhatsAppUrl(lead.Telepon) ? (
+                        <a
+                          href={toWhatsAppUrl(lead.Telepon)!}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title="Chat langsung via WhatsApp"
+                          className="inline-flex items-center gap-1 text-xs text-emerald-600 dark:text-emerald-400 hover:underline tabular-nums mt-0.5"
+                        >
+                          <MessageCircle size={12} className="shrink-0" />
+                          {lead.Telepon}
+                        </a>
+                      ) : (
+                        <div className="text-xs text-gray-500 dark:text-slate-400 tabular-nums">{lead.Telepon || '-'}</div>
+                      )}
                   </td>
                   <td className={`${pClass} text-sm text-gray-700`}>
                       <input type="email" aria-label={`Email ${lead['Nama Perusahaan']}`} className="w-full p-1.5 text-xs border border-gray-200 dark:border-slate-600 rounded outline-none bg-gray-50 dark:bg-slate-900 hover:bg-white dark:hover:bg-slate-800 focus:ring-1 focus:ring-blue-400 transition dark:text-slate-200 focus:scale-[1.02] active:scale-95"
                           placeholder="Ketik email..."
                           value={lead.Email || ''}
-                          onChange={(e) => onUpdateField(lead['Nama Perusahaan'], 'Email', e.target.value)}
+                          onChange={(e) => onUpdateField(leadKey, 'Email', e.target.value)}
                       />
                   </td>
                   <td className={`${pClass} text-sm`}>
                       <input type="date" aria-label={`Jadwal Follow Up ${lead['Nama Perusahaan']}`} className="w-full p-1.5 text-xs border border-gray-200 dark:border-slate-600 rounded outline-none bg-gray-50 dark:bg-slate-900 hover:bg-white dark:hover:bg-slate-800 focus:ring-1 focus:ring-blue-400 transition dark:text-slate-200 focus:scale-[1.02] active:scale-95"
-                          value={lead.NextFollowUpDate || ''}
-                          onChange={(e) => onUpdateField(lead['Nama Perusahaan'], 'NextFollowUpDate', e.target.value)}
+                          value={dateValue}
+                          onChange={(e) => onUpdateField(leadKey, 'NextFollowUpDate', e.target.value)}
                       />
                   </td>
                   <td className={`${pClass}`}>
@@ -203,7 +244,7 @@ export default function LeadsTable({
                   </td>
                   <td className={`${pClass}`}>
                       <div className="text-gray-900 dark:text-slate-200 font-semibold tabular-nums">
-                        {!lead['Nilai Deal'] || lead['Nilai Deal'] === 0 || lead['Nilai Deal'] === 0 
+                        {!lead['Nilai Deal'] || lead['Nilai Deal'] === 0 
                           ? '-' 
                           : (typeof lead['Nilai Deal'] === 'number' 
                               ? `Rp ${lead['Nilai Deal'].toLocaleString('id-ID')}` 
@@ -218,7 +259,7 @@ export default function LeadsTable({
                       <textarea aria-label={`Catatan ${lead['Nama Perusahaan']}`} className="w-full h-16 p-2 text-xs border border-gray-200 dark:border-slate-600 rounded outline-none resize-none bg-gray-50 dark:bg-slate-900 hover:bg-white dark:hover:bg-slate-800 focus:ring-1 focus:ring-blue-400 transition dark:text-slate-200 focus:scale-[1.02]"
                           placeholder="Ketik catatan..."
                           value={lead.Catatan || ''}
-                          onChange={(e) => onUpdateField(lead['Nama Perusahaan'], 'Catatan', e.target.value)}
+                          onChange={(e) => onUpdateField(leadKey, 'Catatan', e.target.value)}
                       />
                   </td>
                   <td className={`${pClass} text-center`}>
@@ -248,20 +289,38 @@ export default function LeadsTable({
         ) : leads.length === 0 ? (
             <div className="text-center p-8 text-gray-500">Tidak ada data</div>
         ) : (
-            displayedLeads.map((lead, idx) => (
-                <div key={lead['Nama Perusahaan']} className="bg-white dark:bg-slate-900 rounded-xl p-4 shadow-sm border border-gray-200 dark:border-slate-800 flex flex-col gap-3">
+            displayedLeads.map((lead, idx) => {
+                const leadKey = getLeadKey(lead, startIndex + idx);
+                return (
+                <div key={leadKey} className="bg-white dark:bg-slate-900 rounded-xl p-4 shadow-sm border border-gray-200 dark:border-slate-800 flex flex-col gap-3">
                     <div className="flex justify-between items-start">
                         <div className="flex items-start gap-3">
                             <input 
                                 type="checkbox" 
                                 aria-label={`Pilih ${lead['Nama Perusahaan']}`}
-                                checked={selectedLeads.includes(lead['Nama Perusahaan'])}
-                                onChange={() => onToggleSelect(lead['Nama Perusahaan'])}
+                                checked={selectedLeads.includes(leadKey)}
+                                onChange={() => onToggleSelect(leadKey)}
                                 className="mt-1 rounded border-gray-300 dark:border-slate-600 dark:bg-slate-700 w-4 h-4" 
                             />
                             <div>
                                 <h3 className="font-bold text-gray-900 dark:text-slate-100 text-base">{lead['Nama Perusahaan']}</h3>
-                                <div className="text-sm text-gray-600 dark:text-slate-400">{lead.PIC || "-"} • {lead.Telepon}</div>
+                                <div className="text-sm text-gray-600 dark:text-slate-400 flex items-center gap-1.5 flex-wrap">
+                                    <span>{lead.PIC || "-"}</span>
+                                    <span>•</span>
+                                    {toWhatsAppUrl(lead.Telepon) ? (
+                                      <a
+                                        href={toWhatsAppUrl(lead.Telepon)!}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 hover:underline"
+                                      >
+                                        <MessageCircle size={13} />
+                                        {lead.Telepon}
+                                      </a>
+                                    ) : (
+                                      <span>{lead.Telepon || "-"}</span>
+                                    )}
+                                </div>
                             </div>
                         </div>
                         <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold border ${getStageColor(lead.Tahapan)}`}>
@@ -273,7 +332,7 @@ export default function LeadsTable({
                         <div>
                             <span className="text-gray-500 block mb-1">Nilai Deal</span>
                             <div className="font-semibold text-gray-800 dark:text-slate-200">
-                                {!lead['Nilai Deal'] || lead['Nilai Deal'] === 0 || lead['Nilai Deal'] === 0 ? "-" : `Rp ${Number(lead['Nilai Deal']).toLocaleString('id-ID')}`}
+                                {!lead['Nilai Deal'] || lead['Nilai Deal'] === 0 ? "-" : `Rp ${Number(lead['Nilai Deal']).toLocaleString('id-ID')}`}
                             </div>
                         </div>
                         <div>
@@ -289,14 +348,14 @@ export default function LeadsTable({
                             className="w-full p-2 text-sm border border-gray-200 dark:border-slate-600 rounded bg-gray-50 dark:bg-slate-800 outline-none dark:text-slate-200 focus:ring-1 focus:ring-blue-400"
                             placeholder="Email..."
                             value={lead.Email || ""}
-                            onChange={(e) => onUpdateField(lead['Nama Perusahaan'], "Email", e.target.value)}
+                            onChange={(e) => onUpdateField(leadKey, "Email", e.target.value)}
                         />
                         <textarea 
                             aria-label="Catatan Prospek"
                             className="w-full h-16 p-2 text-sm border border-gray-200 dark:border-slate-600 rounded bg-gray-50 dark:bg-slate-800 outline-none resize-none dark:text-slate-200 focus:ring-1 focus:ring-blue-400"
                             placeholder="Catatan..."
                             value={lead.Catatan || ""}
-                            onChange={(e) => onUpdateField(lead['Nama Perusahaan'], "Catatan", e.target.value)}
+                            onChange={(e) => onUpdateField(leadKey, "Catatan", e.target.value)}
                         />
                     </div>
 
@@ -308,7 +367,8 @@ export default function LeadsTable({
                         Follow Up / Aksi
                     </button>
                 </div>
-            ))
+                );
+            })
         )}
       </div>
       
@@ -342,17 +402,17 @@ export default function LeadsTable({
               <nav className="relative z-0 inline-flex rounded-md shadow-sm -space-x-px" aria-label="Pagination">
                 <button
                   onClick={() => setCurrentPage(prev => Math.max(prev - 1, 1))}
-                  disabled={currentPage === 1}
+                  disabled={safePage === 1}
                   className="relative inline-flex items-center px-2 py-2 rounded-l-md border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm font-medium text-gray-500 dark:text-slate-300 hover:bg-gray-50 dark:hover:bg-slate-700 disabled:opacity-50 transition-all active:scale-95"
                 >
                   <ChevronLeft size={16} />
                 </button>
                 <span className="relative inline-flex items-center px-4 py-2 border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm font-semibold text-gray-700 dark:text-slate-200 tabular-nums">
-                  Hal {currentPage} dari {totalPages}
+                  Hal {safePage} dari {totalPages}
                 </span>
                 <button
                   onClick={() => setCurrentPage(prev => Math.min(prev + 1, totalPages))}
-                  disabled={currentPage === totalPages}
+                  disabled={safePage === totalPages}
                   className="relative inline-flex items-center px-2 py-2 rounded-r-md border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm font-medium text-gray-500 dark:text-slate-300 hover:bg-gray-50 dark:hover:bg-slate-700 disabled:opacity-50 transition-all active:scale-95"
                 >
                   <ChevronRight size={16} />

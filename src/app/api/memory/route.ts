@@ -2,14 +2,14 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { cookies } from 'next/headers';
 import { jwtVerify } from 'jose';
+import { getJwtSecret } from '@/lib/absenkuAuth';
 
 async function getAuthUsername() {
     const cookieStore = await cookies();
     const token = cookieStore.get('crm_session')?.value;
     if (!token) return null;
     try {
-        const secret = new TextEncoder().encode(process.env.SESSION_SECRET || 'fallback-secret-key-change-in-production');
-        const { payload } = await jwtVerify(token, secret);
+        const { payload } = await jwtVerify(token, getJwtSecret());
         return payload.username as string;
     } catch {
         return null;
@@ -23,7 +23,7 @@ export async function GET() {
 
         const memories = await prisma.aiMemory.findMany({
             where: { username },
-            orderBy: { createdAt: 'desc' }
+            orderBy: { createdAt: 'desc' },
         });
         return NextResponse.json(memories);
     } catch (error: any) {
@@ -37,13 +37,16 @@ export async function POST(req: Request) {
         if (!username) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
         const { content } = await req.json();
-        if (!content) return NextResponse.json({ error: "Content required" }, { status: 400 });
+        if (!content || !String(content).trim()) {
+            return NextResponse.json({ error: 'Content required' }, { status: 400 });
+        }
 
+        await prisma.user.upsert({ where: { username }, create: { username }, update: {} });
         const memory = await prisma.aiMemory.create({
             data: {
-                content,
-                username
-            }
+                content: String(content).trim(),
+                username,
+            },
         });
         return NextResponse.json(memory);
     } catch (error: any) {
@@ -58,10 +61,10 @@ export async function DELETE(req: Request) {
 
         const { searchParams } = new URL(req.url);
         const id = searchParams.get('id');
-        if (!id) return NextResponse.json({ error: "ID required" }, { status: 400 });
+        if (!id) return NextResponse.json({ error: 'ID required' }, { status: 400 });
 
         await prisma.aiMemory.deleteMany({
-            where: { id, username }
+            where: { id, username },
         });
         return NextResponse.json({ success: true });
     } catch (error: any) {

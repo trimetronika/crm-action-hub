@@ -3,7 +3,17 @@ import { Lead } from './types';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell } from 'recharts';
 import { Users, DollarSign, Clock, AlertCircle } from 'lucide-react';
 
-export default function SummaryCards({ leads }: { leads: Lead[] }) {
+interface SummaryCardsProps {
+    leads: Lead[];
+    followUpFilter?: 'all' | 'overdue' | 'today';
+    onFollowUpFilterChange?: (filter: 'all' | 'overdue' | 'today') => void;
+}
+
+export default function SummaryCards({
+    leads,
+    followUpFilter = 'all',
+    onFollowUpFilterChange,
+}: SummaryCardsProps) {
     const totalLeads = leads.length;
 
     const totalValue = leads.reduce((acc, lead) => {
@@ -30,19 +40,26 @@ export default function SummaryCards({ leads }: { leads: Lead[] }) {
         value: stageCounts[stage]
     })).sort((a,b) => b.value - a.value);
 
-    // Calculate overdues
-    const today = new Date();
-    today.setHours(0,0,0,0);
+    // Calculate overdues and today's follow-ups using local YYYY-MM-DD to avoid UTC/WIB timezone skew
+    const now = new Date();
+    const todayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const toDateKey = (dateStr?: string) => {
+        if (!dateStr) return '';
+        const match = String(dateStr).match(/^(\d{4}-\d{2}-\d{2})/);
+        if (match) return match[1];
+        const parsed = new Date(dateStr);
+        if (Number.isNaN(parsed.getTime())) return '';
+        return `${parsed.getFullYear()}-${String(parsed.getMonth() + 1).padStart(2, '0')}-${String(parsed.getDate()).padStart(2, '0')}`;
+    };
+
     const overdues = leads.filter(l => {
-        if (!l.NextFollowUpDate) return false;
-        const d = new Date(l.NextFollowUpDate);
-        return d < today;
+        const key = toDateKey(l.NextFollowUpDate);
+        return Boolean(key) && key < todayKey;
     }).length;
     
     const todays = leads.filter(l => {
-        if (!l.NextFollowUpDate) return false;
-        const d = new Date(l.NextFollowUpDate);
-        return d.getTime() === today.getTime();
+        const key = toDateKey(l.NextFollowUpDate);
+        return Boolean(key) && key === todayKey;
     }).length;
 
     const colors = ['#3b82f6', '#10b981', '#f59e0b', '#6366f1', '#ec4899', '#8b5cf6', '#64748b'];
@@ -73,14 +90,29 @@ export default function SummaryCards({ leads }: { leads: Lead[] }) {
                 </div>
             </div>
 
-            <div className="bg-white dark:bg-slate-800 p-4 rounded-xl shadow-sm border border-gray-100 dark:border-slate-700 flex flex-col justify-between">
+            <div className={`bg-white dark:bg-slate-800 p-4 rounded-xl shadow-sm border transition-all flex flex-col justify-between ${followUpFilter !== 'all' ? 'border-orange-400 dark:border-orange-500 ring-2 ring-orange-500/20' : 'border-gray-100 dark:border-slate-700'}`}>
                 <div className="flex justify-between items-start">
                     <div>
                         <p className="text-sm text-gray-500 dark:text-slate-400 font-medium">Tugas Follow Up</p>
-                        <h3 className="text-xl font-bold text-gray-800 dark:text-slate-100 mt-1">
-                            <span className="text-red-500">{overdues}</span> <span className="text-sm text-gray-400 font-normal">Terlambat</span>
-                        </h3>
-                        <p className="text-xs text-orange-500 mt-1 font-medium">{todays} Jadwal Hari Ini</p>
+                        <div className="mt-1 flex flex-col items-start gap-1">
+                            <button
+                                type="button"
+                                onClick={() => onFollowUpFilterChange?.(followUpFilter === 'overdue' ? 'all' : 'overdue')}
+                                className={`text-left rounded px-1 -ml-1 transition ${followUpFilter === 'overdue' ? 'bg-red-100 dark:bg-red-900/40' : 'hover:bg-gray-100 dark:hover:bg-slate-700/60'}`}
+                                title="Klik untuk filter prospek yang terlambat"
+                            >
+                                <span className="text-xl font-bold text-red-500">{overdues}</span>{' '}
+                                <span className="text-sm text-gray-400 font-normal">Terlambat</span>
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => onFollowUpFilterChange?.(followUpFilter === 'today' ? 'all' : 'today')}
+                                className={`text-xs font-medium rounded px-1 -ml-1 transition ${followUpFilter === 'today' ? 'bg-orange-100 dark:bg-orange-900/40 text-orange-600 dark:text-orange-300' : 'text-orange-500 hover:bg-gray-100 dark:hover:bg-slate-700/60'}`}
+                                title="Klik untuk filter jadwal follow up hari ini"
+                            >
+                                {todays} Jadwal Hari Ini
+                            </button>
+                        </div>
                     </div>
                     <div className="p-2 bg-orange-50 dark:bg-orange-900/30 text-orange-600 dark:text-orange-400 rounded-lg">
                         <Clock size={20} />

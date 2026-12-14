@@ -2,17 +2,16 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { cookies } from 'next/headers';
 import { jwtVerify } from 'jose';
+import { getJwtSecret } from '@/lib/absenkuAuth';
 
-// Helper to verify session in API
 async function checkAuth() {
   const cookieStore = await cookies();
   const token = cookieStore.get('crm_session')?.value;
   if (!token) return null;
   try {
-    const secret = new TextEncoder().encode(process.env.SESSION_SECRET || 'fallback-secret-key-change-in-production');
-    const { payload } = await jwtVerify(token, secret);
+    const { payload } = await jwtVerify(token, getJwtSecret());
     return payload.username as string;
-  } catch (e) {
+  } catch {
     return null;
   }
 }
@@ -24,17 +23,15 @@ export async function GET() {
   try {
     let settings = await prisma.settings.findUnique({ where: { username } });
     if (!settings) {
-      // Ensure user exists
       await prisma.user.upsert({ where: { username }, create: { username }, update: {} });
       settings = await prisma.settings.create({
-        data: { username, aiModel: 'gemini-3.6-flash' }
+        data: { username, aiModel: 'gemini-2.5-flash' },
       });
     }
-    
-    // Mask API key for GET request security
-    const maskedKey = settings.geminiKey ? "••••••••" : "";
+
+    const maskedKey = settings.geminiKey ? '••••••••' : '';
     return NextResponse.json({ ...settings, geminiKey: maskedKey });
-  } catch (error) {
+  } catch {
     return NextResponse.json({ error: 'Database error' }, { status: 500 });
   }
 }
@@ -46,13 +43,12 @@ export async function POST(req: Request) {
   try {
     const body = await req.json();
     const { geminiKey, aiModel, templatePath } = body;
-    
+
     const dataToUpdate: any = { aiModel, templatePath };
-    if (geminiKey && geminiKey !== "••••••••") {
-      dataToUpdate.geminiKey = geminiKey;
+    if (geminiKey && geminiKey !== '••••••••') {
+      dataToUpdate.geminiKey = geminiKey.trim();
     }
 
-    // Ensure user exists
     await prisma.user.upsert({ where: { username }, create: { username }, update: {} });
 
     const settings = await prisma.settings.upsert({
@@ -60,12 +56,13 @@ export async function POST(req: Request) {
       update: dataToUpdate,
       create: {
         username,
-        ...dataToUpdate
-      }
+        ...dataToUpdate,
+      },
     });
 
-    return NextResponse.json({ success: true, settings });
-  } catch (error) {
+    const maskedKey = settings.geminiKey ? '••••••••' : '';
+    return NextResponse.json({ success: true, settings: { ...settings, geminiKey: maskedKey } });
+  } catch {
     return NextResponse.json({ error: 'Database error' }, { status: 500 });
   }
 }

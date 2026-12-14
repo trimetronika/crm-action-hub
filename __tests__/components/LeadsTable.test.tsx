@@ -48,9 +48,7 @@ describe('LeadsTable Component', () => {
         onFollowUp={vi.fn()}
         onUpdateField={vi.fn()}
         density="standard"
-        
-        requestSort={requestSortMock}
-       requestSort={()=>{}}/>
+        requestSort={requestSortMock} />
     );
     
     const dealSortButton = screen.getByLabelText(/Sortir Nilai Deal/i);

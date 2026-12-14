@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useMemo, useLayoutEffect } from 'react';
+import React, { useState, useEffect, useMemo, useLayoutEffect, useRef } from 'react';
 import * as XLSX from 'xlsx';
 import { Upload, RefreshCw, Search, Filter, X, Download } from 'lucide-react';
 import { Toaster, toast } from 'react-hot-toast';
@@ -26,7 +26,10 @@ export default function Dashboard() {
     // Filters and UI state
     const [filterStage, setFilterStage] = useState("All");
     const [filterMonth, setFilterMonth] = useState("All");
+    const [followUpFilter, setFollowUpFilter] = useState<'all' | 'overdue' | 'today'>('all');
     const [searchQuery, setSearchQuery] = useState("");
+    const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
+    const debounceTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
     const [syncStart, setSyncStart] = useState("");
     const [syncEnd, setSyncEnd] = useState("");
     const [sortConfig, setSortConfig] = useState<{ key: keyof Lead, direction: 'asc'|'desc' } | null>(null);
@@ -64,76 +67,106 @@ export default function Dashboard() {
         setSyncEnd(ym);
     }, []);
 
-    const handleToggleSelect = (leadName: string) => {
+    const getLeadKey = (l: Lead) => l.id || `${l['Nama Perusahaan'] || l.namaPerusahaan || 'lead'}::${l.Bulan || ''}::`;
+
+    const handleToggleSelect = (leadKey: string) => {
         setSelectedLeads(prev => 
-            prev.includes(leadName) 
-                ? prev.filter(n => n !== leadName)
-                : [...prev, leadName]
+            prev.includes(leadKey) 
+                ? prev.filter(k => k !== leadKey)
+                : [...prev, leadKey]
         );
     };
 
-    const handleSelectAll = (selectAll: boolean, displayedLeadNames: string[]) => {
+    const handleSelectAll = (selectAll: boolean, displayedLeadKeys: string[]) => {
         if (selectAll) {
-            const newSelected = new Set([...selectedLeads, ...displayedLeadNames]);
+            const newSelected = new Set([...selectedLeads, ...displayedLeadKeys]);
             setSelectedLeads(Array.from(newSelected));
         } else {
-            setSelectedLeads(prev => prev.filter(name => !displayedLeadNames.includes(name)));
+            setSelectedLeads(prev => prev.filter(key => !displayedLeadKeys.includes(key)));
         }
     };
 
-    const handleBulkDelete = () => {
-        const newLeads = leads.filter(l => !selectedLeads.includes(l['Nama Perusahaan']));
-        setLeads(newLeads);
-        toast.success(`${selectedLeads.length} prospek berhasil dihapus`);
-        setSelectedLeads([]);
-        setShowDeleteConfirm(false);
+    const handleBulkDelete = async () => {
+        const idsToDelete = leads
+            .filter(l => selectedLeads.includes(getLeadKey(l)) && l.id)
+            .map(l => l.id as string);
+
+        const loadingToast = toast.loading("Menghapus prospek...");
+        try {
+            if (idsToDelete.length > 0) {
+                const res = await fetch('/api/leads', {
+                    method: 'DELETE',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ ids: idsToDelete })
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) {
+                    throw new Error(data.error || 'Gagal menghapus data di database');
+                }
+            }
+            const newLeads = leads.filter(l => !selectedLeads.includes(getLeadKey(l)));
+            setLeads(newLeads);
+            toast.success(`${selectedLeads.length} prospek berhasil dihapus`, { id: loadingToast });
+            setSelectedLeads([]);
+            setShowDeleteConfirm(false);
+        } catch (e: any) {
+            toast.error(e.message || 'Gagal menghapus prospek', { id: loadingToast });
+        }
     };
 
     const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
         const file = e.target.files?.[0];
         if (!file) return;
-        
+
+        const loadingToast = toast.loading("Membaca & memvalidasi file Excel...");
         const reader = new FileReader();
-        reader.onload = (evt) => {
-            const bstr = evt.target?.result;
-            const wb = XLSX.read(bstr, { type: 'binary' });
-            const wsname = wb.SheetNames[0];
-            const ws = wb.Sheets[wsname];
-            const data = XLSX.utils.sheet_to_json(ws) as Lead[];
-            
-            const currentLeads = [...leads];
-            let newCount = 0;
-            let updateCount = 0;
-            
-            data.forEach(incoming => {
-                const idx = currentLeads.findIndex(l => l['Nama Perusahaan'].toLowerCase() === incoming['Nama Perusahaan']?.toLowerCase());
-                if(idx !== -1) {
-                    currentLeads[idx] = { ...currentLeads[idx], ...incoming };
-                    updateCount++;
-                } else {
-                    currentLeads.push(incoming);
-                    newCount++;
+        reader.onload = async (evt) => {
+            try {
+                const bstr = evt.target?.result;
+                const wb = XLSX.read(bstr, { type: 'binary' });
+                const wsname = wb.SheetNames[0];
+                const ws = wb.Sheets[wsname];
+                const data = XLSX.utils.sheet_to_json(ws);
+
+                if (!Array.isArray(data) || data.length === 0) {
+                    toast.error("File Excel kosong atau format tidak dikenali.", { id: loadingToast });
+                    return;
                 }
-            });
-            setLeads(currentLeads);
-            toast.success(`Import selesai: ${newCount} prospek baru, ${updateCount} diperbarui`);
+
+                const res = await fetch('/api/import/preview', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ type: 'excel', data })
+                });
+                const resData = await res.json();
+                if (!res.ok || !resData.success) {
+                    throw new Error(resData.error || "Gagal memproses pratinjau impor Excel");
+                }
+
+                toast.dismiss(loadingToast);
+                setPreviewData(resData.preview);
+            } catch (err: any) {
+                toast.error(err.message || "Gagal membaca file Excel", { id: loadingToast });
+            }
         };
         reader.readAsBinaryString(file);
         e.target.value = '';
     };
 
     const handleCommitImport = async () => {
+        if (!previewData) return;
         setIsCommitting(true);
-        const loadingToast = toast.loading("Menyimpan data...");
+        const loadingToast = toast.loading("Menyimpan data ke database...");
         try {
             const res = await fetch('/api/import/commit', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(previewData) // previewData is the payload itself (newRows, updateRows, missingIds)
+                body: JSON.stringify(previewData)
             });
             const data = await res.json();
             if (data.success) {
-                toast.success(`Berhasil menyimpan ${previewData.leads.length} leads!`, { id: loadingToast });
+                const totalSaved = (previewData.newRows?.length || 0) + (previewData.updateRows?.length || 0);
+                toast.success(`Berhasil menyimpan ${totalSaved} prospek ke database!`, { id: loadingToast });
                 setPreviewData(null);
                 refreshLeads();
             } else {
@@ -158,15 +191,20 @@ export default function Dashboard() {
             });
             const responseData = await res.json();
             
-            if(res.status === 409) {
-                setPreviewData(responseData);
-                toast.dismiss(loadingToast);
-                setLoadingSync(false);
+            if (res.status === 409) {
+                toast.error(responseData.error || "Terdapat proses sinkronisasi lain yang sedang berjalan.", { id: loadingToast });
+                return;
+            }
+
+            if (res.status === 401) {
+                toast.error(responseData.error || "Sesi Absenku habis. Silakan login ulang.", { id: loadingToast });
                 return;
             }
             
             if (responseData.success) {
-                toast.success(`Berhasil mensinkronisasi data periode ${syncStart} - ${syncEnd}`, { id: loadingToast });
+                const stats = responseData.data;
+                const detail = stats ? ` (+${stats.imported} baru, ${stats.updated} update, ${stats.skipped} tetap)` : '';
+                toast.success(`Sinkronisasi ${syncStart} - ${syncEnd} selesai${detail}`, { id: loadingToast });
                 refreshLeads();
             } else {
                 throw new Error(responseData.error);
@@ -193,6 +231,7 @@ export default function Dashboard() {
             "Nilai Deal": l['Nilai Deal'] || l.nilaiDeal || 0,
             "Catatan": l.Catatan || l.catatan,
             "Email": l.Email || l.email,
+            "Jadwal Follow Up": l.NextFollowUpDate || '',
             "Update Terakhir": l['Last Updated'] || l.updateTerakhir
         })));
         const workbook = XLSX.utils.book_new();
@@ -201,11 +240,11 @@ export default function Dashboard() {
         toast.success("Berhasil mengekspor data ke Excel");
     };
 
-    const handleUpdateField = (leadName: string, field: keyof Lead, value: any) => {
-        const leadToUpdate = leads.find(l => l['Nama Perusahaan'] === leadName);
+    const handleUpdateField = (leadKey: string, field: keyof Lead, value: any) => {
+        const leadToUpdate = leads.find(l => getLeadKey(l) === leadKey);
         
         setLeads(prev => prev.map(l => {
-            if (l['Nama Perusahaan'] === leadName) {
+            if (getLeadKey(l) === leadKey) {
                 return { ...l, [field]: value };
             }
             return l;
@@ -213,16 +252,46 @@ export default function Dashboard() {
         
         if (leadToUpdate && leadToUpdate.id) {
             if (field === 'Email' || field === 'Catatan' || field === 'NextFollowUpDate') {
-                fetch('/api/leads', {
-                    method: 'PUT',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ 
-                        id: leadToUpdate.id, 
-                        email: field === 'Email' ? value : leadToUpdate.Email, 
-                        catatan: field === 'Catatan' ? value : leadToUpdate.Catatan,
-                        nextFollowUpDate: field === 'NextFollowUpDate' ? value : leadToUpdate.NextFollowUpDate
-                    })
-                }).catch(console.error);
+                const payload = {
+                    id: leadToUpdate.id,
+                    email: field === 'Email' ? value : leadToUpdate.Email,
+                    catatan: field === 'Catatan' ? value : leadToUpdate.Catatan,
+                    nextFollowUpDate: field === 'NextFollowUpDate' ? value : leadToUpdate.NextFollowUpDate
+                };
+
+                const persistChange = async () => {
+                    setSaveStatus('saving');
+                    try {
+                        const res = await fetch('/api/leads', {
+                            method: 'PUT',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(payload)
+                        });
+                        if (!res.ok) throw new Error('Gagal menyimpan perubahan');
+                        setSaveStatus('saved');
+                        setTimeout(() => setSaveStatus(prev => (prev === 'saved' ? 'idle' : prev)), 2000);
+                    } catch (err) {
+                        console.error(err);
+                        setSaveStatus('idle');
+                        toast.error('Gagal menyimpan perubahan ke database');
+                    }
+                };
+
+                const timerKey = `${leadToUpdate.id}:${field}`;
+                if (debounceTimersRef.current[timerKey]) {
+                    clearTimeout(debounceTimersRef.current[timerKey]);
+                }
+
+                // Save date immediately; debounce text fields (Email / Catatan) by 500ms
+                if (field === 'NextFollowUpDate') {
+                    persistChange();
+                } else {
+                    setSaveStatus('saving');
+                    debounceTimersRef.current[timerKey] = setTimeout(() => {
+                        delete debounceTimersRef.current[timerKey];
+                        persistChange();
+                    }, 500);
+                }
             }
         }
     };
@@ -278,9 +347,18 @@ export default function Dashboard() {
     };
 
     const processedLeads = useMemo(() => {
+        const now = new Date();
+        const todayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+
         let filtered = leads.filter(l => {
             if (filterStage !== "All" && l.Tahapan !== filterStage) return false;
             if (filterMonth !== "All" && l.Bulan !== filterMonth) return false;
+            if (followUpFilter !== 'all') {
+                const dateKey = l.NextFollowUpDate ? String(l.NextFollowUpDate).slice(0, 10) : '';
+                if (!dateKey) return false;
+                if (followUpFilter === 'overdue' && !(dateKey < todayKey)) return false;
+                if (followUpFilter === 'today' && dateKey !== todayKey) return false;
+            }
             if (searchQuery) {
                 const q = searchQuery.toLowerCase();
                 return (l['Nama Perusahaan'] && l['Nama Perusahaan'].toLowerCase().includes(q)) || (l.PIC && l.PIC.toLowerCase().includes(q));
@@ -317,7 +395,7 @@ export default function Dashboard() {
         }
 
         return filtered;
-    }, [leads, filterStage, filterMonth, searchQuery, sortConfig]);
+    }, [leads, filterStage, filterMonth, followUpFilter, searchQuery, sortConfig]);
 
     return (
         <>
@@ -334,7 +412,7 @@ export default function Dashboard() {
 
             {showBulkWAModal && (
                 <BulkWAModal
-                    selectedLeads={leads.filter(l => selectedLeads.includes(l['Nama Perusahaan']))}
+                    selectedLeads={leads.filter(l => selectedLeads.includes(getLeadKey(l)))}
                     onClose={() => {
                         setShowBulkWAModal(false);
                         setSelectedLeads([]);
@@ -346,7 +424,11 @@ export default function Dashboard() {
 
             <main className="flex-1 overflow-y-auto px-4 sm:px-6 lg:px-8 py-8 w-full relative">
                 <div className="max-w-7xl mx-auto">
-                    <SummaryCards leads={processedLeads} />
+                    <SummaryCards
+                        leads={processedLeads}
+                        followUpFilter={followUpFilter}
+                        onFollowUpFilterChange={setFollowUpFilter}
+                    />
 
                     {/* Action Toolbar */}
                     <div className="flex flex-col md:flex-row justify-between items-start md:items-end mb-6 gap-4 bg-white dark:bg-slate-900 p-4 rounded-xl shadow-sm border border-gray-200 dark:border-slate-800 transition-colors">
@@ -366,7 +448,7 @@ export default function Dashboard() {
                                 className="flex items-center gap-2 px-4 py-2 bg-white dark:bg-slate-800 text-gray-700 dark:text-slate-200 border border-gray-300 dark:border-slate-700 rounded-lg hover:bg-gray-50 dark:hover:bg-slate-700 transition shadow-sm active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
                             >
                                 <Download size={18} className="text-gray-500 dark:text-slate-400" /> 
-                                <span className="text-sm font-medium">Export CSV</span>
+                                <span className="text-sm font-medium">Export Excel</span>
                             </button>
                             <button 
                                 onClick={handleSyncAbsenku}
@@ -456,6 +538,12 @@ export default function Dashboard() {
                                 </div>
                             </div>
                             <div className="text-sm font-medium flex items-center gap-4">
+                                {saveStatus === 'saving' && (
+                                    <span className="text-xs text-blue-500 animate-pulse">Menyimpan...</span>
+                                )}
+                                {saveStatus === 'saved' && (
+                                    <span className="text-xs text-emerald-600 dark:text-emerald-400 font-medium">Tersimpan ✓</span>
+                                )}
                                 {leads.length > 0 && (
                                     <>
                                         <span className="text-xs text-gray-500 dark:text-slate-400 hidden lg:inline">
@@ -489,8 +577,8 @@ export default function Dashboard() {
                             </div>
                         )}
 
-                        {/* Onboarding State */}
-                        {processedLeads.length === 0 && !isLoading && (
+                        {/* Onboarding State (only when entire database has 0 leads) */}
+                        {leads.length === 0 && !isLoading && (
                             <div className="bg-blue-50 dark:bg-blue-900/20 border-b border-blue-200 dark:border-blue-800 p-6 text-blue-800 dark:text-blue-300">
                                 <h3 className="text-lg font-bold mb-2">Selamat Datang di CRM Absenku!</h3>
                                 <p className="mb-4 text-sm">Sepertinya data leads Anda masih kosong. Anda dapat memulai dengan:</p>
@@ -502,17 +590,39 @@ export default function Dashboard() {
                             </div>
                         )}
 
+                        {/* Filter empty state notice when DB has data but current filter matches 0 rows */}
+                        {leads.length > 0 && processedLeads.length === 0 && !isLoading && (
+                            <div className="bg-amber-50 dark:bg-amber-900/20 border-b border-amber-200 dark:border-amber-800/50 px-6 py-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-amber-900 dark:text-amber-200">
+                                <p className="text-sm">
+                                    Tidak ada prospek yang cocok dengan filter aktif (<strong>{filterMonth === 'All' ? 'Semua Bulan' : filterMonth}</strong> / <strong>{filterStage === 'All' ? 'Semua Tahapan' : filterStage}</strong>) dari total <strong>{leads.length}</strong> data tersimpan.
+                                </p>
+                                <button
+                                    onClick={() => {
+                                        setFilterMonth('All');
+                                        setFilterStage('All');
+                                        setFollowUpFilter('all');
+                                        setSearchQuery('');
+                                        sessionStorage.setItem('crm_filterMonth', 'All');
+                                        sessionStorage.setItem('crm_filterStage', 'All');
+                                        sessionStorage.setItem('crm_searchQuery', '');
+                                    }}
+                                    className="px-3 py-1.5 text-xs font-semibold bg-amber-600 hover:bg-amber-700 text-white rounded-lg transition shrink-0"
+                                >
+                                    Reset Filter
+                                </button>
+                            </div>
+                        )}
+
                         <LeadsTable  
                             leads={processedLeads} 
                             selectedLeads={selectedLeads}
                             onToggleSelect={handleToggleSelect}
-                            onSelectAll={(s) => handleSelectAll(s, processedLeads.map(l => l['Nama Perusahaan']))}
+                            onSelectAll={(s) => handleSelectAll(s, processedLeads.map(l => getLeadKey(l)))}
                             onFollowUp={(lead) => router.push(`/copilot?id=${encodeURIComponent(lead.id || '')}`)}
                             onUpdateField={handleUpdateField}
                             density={density}
                             requestSort={requestSort}
-                            
-                            
+                            isLoading={isLoading}
                         />
                     </div>
                 </div>
@@ -540,11 +650,25 @@ export default function Dashboard() {
                                 Batal
                             </button>
                             <button 
-                                onClick={() => {
-                                    setLeads([]);
-                                    setSelectedLeads([]);
-                                    setShowClearConfirm(false);
-                                    toast.success("Seluruh data berhasil dihapus");
+                                onClick={async () => {
+                                    const loadingToast = toast.loading("Menghapus seluruh data...");
+                                    try {
+                                        const res = await fetch('/api/leads', {
+                                            method: 'DELETE',
+                                            headers: { 'Content-Type': 'application/json' },
+                                            body: JSON.stringify({ clearAll: true })
+                                        });
+                                        const data = await res.json();
+                                        if (!res.ok || !data.success) {
+                                            throw new Error(data.error || 'Gagal menghapus data di database');
+                                        }
+                                        setLeads([]);
+                                        setSelectedLeads([]);
+                                        setShowClearConfirm(false);
+                                        toast.success("Seluruh data berhasil dihapus", { id: loadingToast });
+                                    } catch (e: any) {
+                                        toast.error(e.message || "Gagal menghapus data", { id: loadingToast });
+                                    }
                                 }}
                                 className="flex-1 px-4 py-2 bg-red-600 text-white rounded-lg font-medium hover:bg-red-700 transition-all active:scale-95 shadow-sm shadow-red-500/20"
                             >

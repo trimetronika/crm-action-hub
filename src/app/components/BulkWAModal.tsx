@@ -52,7 +52,7 @@ export default function BulkWAModal({ selectedLeads, onClose, onSuccess }: BulkW
                 // Silent refresh in the background to update the inbox
                 refreshLeads();
             } else {
-                toast.error('Gagal membuat draf massal.');
+                toast.error(data.error || data.details || 'Gagal membuat draf massal.');
             }
         } catch (error) {
             console.error(error);

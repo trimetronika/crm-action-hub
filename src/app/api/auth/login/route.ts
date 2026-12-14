@@ -1,71 +1,147 @@
 import { NextResponse } from 'next/server';
-import { execFile } from 'child_process';
-import path from 'path';
 import { SignJWT } from 'jose';
 import { cookies } from 'next/headers';
-import { encryptString } from '@/lib/encryption';
-
-const getJwtSecret = () => {
-  const secret = process.env.SESSION_SECRET;
-  if (!secret) {
-    if (process.env.NODE_ENV === 'production') {
-      throw new Error('FATAL: SESSION_SECRET is not defined in production environment.');
-    }
-    return new TextEncoder().encode('fallback-secret-key-change-in-production');
-  }
-  return new TextEncoder().encode(secret);
-};
+import { decryptString, encryptString } from '@/lib/encryption';
+import {
+  ABSENKU_BASE_URL,
+  ABSENKU_USER_AGENT,
+  getJwtSecret,
+  mergeSetCookies,
+  serializeCookies,
+} from '@/lib/absenkuAuth';
 
 export async function POST(req: Request) {
   try {
-    const { username, password } = await req.json();
+    const { username, password, captcha } = await req.json();
 
     if (!username || !password) {
-      return NextResponse.json({ success: false, error: 'Username dan Password wajib diisi' }, { status: 400 });
+      return NextResponse.json(
+        { success: false, error: 'Username dan Password wajib diisi' },
+        { status: 400 }
+      );
     }
 
-    const scriptPath = path.join(process.cwd(), 'python_scripts', 'sync_kanban.py');
+    if (!captcha || !captcha.trim()) {
+      return NextResponse.json(
+        { success: false, error: 'Kode CAPTCHA wajib diisi' },
+        { status: 400 }
+      );
+    }
 
-    return new Promise<NextResponse>((resolve) => {
-      execFile('python', [scriptPath, '--user', username, '--password', password, '--check-login-only'], async (error, stdout, stderr) => {
-        if (error) {
-          resolve(NextResponse.json({ success: false, error: 'Kredensial salah atau gagal memverifikasi login.' }, { status: 401 }));
-          return;
-        }
+    const cookieStore = await cookies();
+    const encryptedCtx = cookieStore.get('absenku_login_ctx')?.value;
+    if (!encryptedCtx) {
+      return NextResponse.json(
+        { success: false, error: 'Sesi CAPTCHA kedaluwarsa. Silakan muat ulang CAPTCHA.' },
+        { status: 400 }
+      );
+    }
 
-        try {
-          const jsonStr = stdout.substring(stdout.indexOf('{'));
-          const result = JSON.parse(jsonStr);
+    let loginCtx: { csrfToken: string; cookies: Record<string, string> };
+    try {
+      loginCtx = JSON.parse(decryptString(encryptedCtx));
+    } catch (e) {
+      console.error('[LOGIN] Failed to decrypt absenku_login_ctx:', e);
+      return NextResponse.json(
+        { success: false, error: 'Sesi CAPTCHA tidak valid. Silakan muat ulang CAPTCHA.' },
+        { status: 400 }
+      );
+    }
 
-          if (result.success) {
-            // Create JWT Token payload with ENCRYPTED password
-            const encryptedPassword = encryptString(password);
-            const token = await new SignJWT({ username, encryptedPassword })
-              .setProtectedHeader({ alg: 'HS256' })
-              .setExpirationTime('24h')
-              .sign(getJwtSecret());
-
-            // Set HTTP-only cookie
-            const cookieStore = await cookies();
-            cookieStore.set('crm_session', token, {
-              httpOnly: true,
-              secure: process.env.NODE_ENV === 'production',
-              sameSite: 'lax',
-              maxAge: 60 * 60 * 24 // 1 day
-            });
-
-            resolve(NextResponse.json({ success: true, message: 'Login berhasil' }));
-          } else {
-            resolve(NextResponse.json({ success: false, error: result.error || 'Login gagal' }, { status: 401 }));
-          }
-        } catch (e: any) {
-          console.error("DEBUG LOGIN ERROR:", e.message, "\nSTDOUT:", stdout, "\nSTDERR:", stderr);
-          resolve(NextResponse.json({ success: false, error: 'Respon skrip tidak valid' }, { status: 500 }));
-        }
-      });
+    const formBody = new URLSearchParams({
+      username: username.trim(),
+      password,
+      captcha: captcha.trim(),
     });
 
+    const loginRes = await fetch(`${ABSENKU_BASE_URL}/web/login/proses`, {
+      method: 'POST',
+      headers: {
+        'User-Agent': ABSENKU_USER_AGENT,
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        'Csrf-Token': loginCtx.csrfToken,
+        CustomCrsf: 'Custom CRSF',
+        'X-Requested-With': 'XMLHttpRequest',
+        Referer: `${ABSENKU_BASE_URL}/web/login`,
+        Origin: ABSENKU_BASE_URL,
+        Accept: 'application/json, text/javascript, */*; q=0.01',
+        Cookie: serializeCookies(loginCtx.cookies),
+      },
+      body: formBody.toString(),
+      redirect: 'manual',
+      cache: 'no-store',
+    });
+
+    const mergedCookies = mergeSetCookies(loginCtx.cookies, loginRes.headers.getSetCookie());
+
+    let isSuccess = false;
+    let errorMessage = 'Login gagal. Periksa kembali username, password, dan CAPTCHA.';
+
+    // Handle redirect-based success
+    const location = loginRes.headers.get('location') || '';
+    if (
+      loginRes.status >= 300 &&
+      loginRes.status < 400 &&
+      location &&
+      !location.toLowerCase().includes('login')
+    ) {
+      isSuccess = true;
+    } else {
+      const rawText = await loginRes.text();
+      try {
+        const result = JSON.parse(rawText);
+        if (result.success === true) {
+          isSuccess = true;
+        } else {
+          errorMessage = result.message || result.error || errorMessage;
+          console.warn('[LOGIN] Absenku rejected credentials/CAPTCHA:', {
+            username: username.trim(),
+            status: loginRes.status,
+            message: errorMessage,
+          });
+        }
+      } catch {
+        console.error('[LOGIN] Non-JSON response from Absenku:', {
+          status: loginRes.status,
+          snippet: rawText.slice(0, 300),
+        });
+        errorMessage = `Respon portal Absenku tidak valid (HTTP ${loginRes.status}).`;
+      }
+    }
+
+    // Clear temporary CAPTCHA context cookie either way
+    cookieStore.delete('absenku_login_ctx');
+
+    if (!isSuccess) {
+      return NextResponse.json({ success: false, error: errorMessage }, { status: 401 });
+    }
+
+    // Store encrypted Absenku session cookie inside JWT (no raw/encrypted password stored)
+    const serializedAbsenkuCookie = serializeCookies(mergedCookies);
+    const encryptedAbsenkuCookie = encryptString(serializedAbsenkuCookie);
+
+    const token = await new SignJWT({
+      username: username.trim(),
+      encryptedAbsenkuCookie,
+    })
+      .setProtectedHeader({ alg: 'HS256' })
+      .setExpirationTime('24h')
+      .sign(getJwtSecret());
+
+    cookieStore.set('crm_session', token, {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === 'production',
+      sameSite: 'lax',
+      maxAge: 60 * 60 * 24, // 1 day
+      path: '/',
+    });
+
+    return NextResponse.json({ success: true, message: 'Login berhasil' });
   } catch (err: any) {
-    return NextResponse.json({ success: false, error: 'Terjadi kesalahan server internal' }, { status: 500 });
+    console.error('[LOGIN] Unexpected server error:', err?.message || err);
+    return NextResponse.json(
+      { success: false, error: 'Terjadi kesalahan server internal saat verifikasi login.' },
+      { status: 500 }
+    );
   }
 }

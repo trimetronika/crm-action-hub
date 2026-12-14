@@ -1,7 +1,7 @@
 "use client";
 
-import React, { useState, useEffect } from 'react';
-import { Settings, Save, ArrowLeft, Info, LogOut } from 'lucide-react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { Settings, Save, ArrowLeft, Info, LogOut, RefreshCw } from 'lucide-react';
 import toast, { Toaster } from 'react-hot-toast';
 import { useRouter } from 'next/navigation';
 import { MemoryManager } from '../components/MemoryManager';
@@ -12,11 +12,32 @@ export default function SettingsPage() {
   const [aiModel, setAiModel] = useState("gemini-3.6-flash");
   const [templatePath, setTemplatePath] = useState("");
   const [loading, setLoading] = useState(true);
+  const [availableModels, setAvailableModels] = useState<{ id: string; label: string }[]>([]);
+  const [modelsSource, setModelsSource] = useState<'live' | 'fallback'>('fallback');
+  const [loadingModels, setLoadingModels] = useState(false);
+
+  const loadModels = useCallback(async () => {
+      setLoadingModels(true);
+      try {
+          const res = await fetch('/api/settings/models?t=' + Date.now(), { cache: 'no-store' });
+          const data = await res.json();
+          if (data.success && Array.isArray(data.models)) {
+              setAvailableModels(data.models);
+              setModelsSource(data.source === 'live' ? 'live' : 'fallback');
+          }
+      } catch {
+          // keep existing list
+      } finally {
+          setLoadingModels(false);
+      }
+  }, []);
 
   useEffect(() => {
-      fetch('/api/settings')
-        .then(res => res.json())
-        .then(data => {
+      Promise.all([
+          fetch('/api/settings').then(res => res.json()),
+          loadModels()
+      ])
+        .then(([data]) => {
             if (data.geminiKey !== undefined) setGeminiKey(data.geminiKey);
             if (data.aiModel) setAiModel(data.aiModel);
             if (data.templatePath) setTemplatePath(data.templatePath);
@@ -39,6 +60,7 @@ export default function SettingsPage() {
           const data = await res.json();
           if (data.success) {
               toast.success("Pengaturan berhasil disimpan", { id: loadingToast });
+              loadModels();
           } else {
               toast.error(data.error || "Gagal menyimpan", { id: loadingToast });
           }
@@ -186,19 +208,39 @@ export default function SettingsPage() {
                         <input type="password" value={geminiKey} onChange={e=>setGeminiKey(e.target.value)} placeholder="AIzaSy..." className="w-full border border-gray-300 dark:border-slate-600 rounded-lg p-2.5 text-sm text-gray-900 dark:text-slate-100 bg-white dark:bg-slate-900 outline-none focus:ring-2 focus:ring-blue-500 transition font-mono" />
                     </div>
                     <div>
-                        <label className="block text-sm font-medium text-gray-700 dark:text-slate-300 mb-1.5">Pilih Model AI (Engine)</label>
+                        <div className="flex items-center justify-between mb-1.5">
+                            <label className="block text-sm font-medium text-gray-700 dark:text-slate-300">
+                                Pilih Model AI (Engine)
+                                {modelsSource === 'live' && (
+                                    <span className="ml-2 text-[11px] font-normal text-emerald-600 dark:text-emerald-400">
+                                        ({availableModels.length} model live dari API Key)
+                                    </span>
+                                )}
+                            </label>
+                            <button
+                                type="button"
+                                onClick={loadModels}
+                                disabled={loadingModels}
+                                className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700 dark:text-blue-400 disabled:opacity-50"
+                            >
+                                <RefreshCw size={12} className={loadingModels ? 'animate-spin' : ''} />
+                                Muat Ulang
+                            </button>
+                        </div>
                         <select value={aiModel} onChange={e=>setAiModel(e.target.value)} className="w-full border border-gray-300 dark:border-slate-600 rounded-lg p-2.5 text-sm text-gray-900 dark:text-slate-100 bg-white dark:bg-slate-900 outline-none focus:ring-2 focus:ring-blue-500 transition">
-                            <option value="gemini-3.7-flash" className="bg-white dark:bg-slate-800">Gemini 3.7 Flash (Sangat Cepat & Terbaru)</option>
-                            <option value="gemini-3.6-flash" className="bg-white dark:bg-slate-800">Gemini 3.6 Flash (Stabil - Rekomendasi)</option>
-                            <option value="gemini-3.5-flash-lite" className="bg-white dark:bg-slate-800">Gemini 3.5 Flash Lite (Kuota Besar: 500 Req/Hari)</option>
-                            <option value="gemini-3.1-pro" className="bg-white dark:bg-slate-800">Gemini 3.1 Pro (Lebih Cerdas & Detail)</option>
+                            {aiModel && !availableModels.some(m => m.id === aiModel) && (
+                                <option value={aiModel} className="bg-white dark:bg-slate-800">{aiModel} (Tersimpan)</option>
+                            )}
+                            {availableModels.map(m => (
+                                <option key={m.id} value={m.id} className="bg-white dark:bg-slate-800">{m.label}</option>
+                            ))}
                         </select>
                     </div>
                 </div>
 
                 <div className="border-b border-gray-100 dark:border-slate-800 pb-4 pt-6">
                     <h2 className="text-lg font-semibold text-gray-800 dark:text-slate-200">Konfigurasi Dokumen</h2>
-                    <p className="text-sm text-gray-500 dark:text-slate-400">Atur *path* referensi untuk *template* surat lokal Anda.</p>
+                    <p className="text-sm text-gray-500 dark:text-slate-400">Atur <em>path</em> referensi untuk <em>template</em> surat lokal Anda.</p>
                 </div>
 
                 <div>
@@ -208,7 +250,7 @@ export default function SettingsPage() {
 
                 <div className="border-b border-gray-100 dark:border-slate-800 pb-4 pt-6">
                     <h2 className="text-lg font-semibold text-gray-800 dark:text-slate-200">Memori Personalisasi AI</h2>
-                    <p className="text-sm text-gray-500 dark:text-slate-400 mb-4">Gunakan *Meta Chatroom* atau *Floating Widget* untuk memberikan instruksi permanen ke AI.</p>
+                    <p className="text-sm text-gray-500 dark:text-slate-400 mb-4">Tambahkan instruksi permanen di bawah ini, atau berikan langsung melalui <em>Meta Chatroom</em> / <em>Floating Widget</em>.</p>
                     <MemoryManager />
                 </div>
 

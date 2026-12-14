@@ -2,21 +2,17 @@ import { NextResponse } from 'next/server';
 import { cookies } from 'next/headers';
 import { jwtVerify } from 'jose';
 import { prisma } from '@/lib/prisma';
-import { execFile } from 'child_process';
-import path from 'path';
 import crypto from 'crypto';
-import { decryptString } from '@/lib/encryption';
+import { getJwtSecret } from '@/lib/absenkuAuth';
 
-async function checkAuthAndGetCreds() {
+async function checkAuth() {
     const cookieStore = await cookies();
     const token = cookieStore.get('crm_session')?.value;
     if (!token) return null;
     try {
-        const secret = new TextEncoder().encode(process.env.SESSION_SECRET || 'fallback-secret-key-change-in-production');
-        const { payload } = await jwtVerify(token, secret);
-        const password = decryptString(payload.encryptedPassword as string);
-        return { username: payload.username as string, password };
-    } catch(e) {
+        const { payload } = await jwtVerify(token, getJwtSecret());
+        return payload.username as string;
+    } catch {
         return null;
     }
 }
@@ -24,88 +20,99 @@ async function checkAuthAndGetCreds() {
 export async function POST(req: Request) {
     try {
         const body = await req.json();
-        const { type, data, start, end } = body;
+        const { type, data } = body;
 
-        const auth = await checkAuthAndGetCreds();
-        if (!auth) return NextResponse.json({ success: false, error: "Sesi tidak valid." }, { status: 401 });
-        const { username, password } = auth;
+        const username = await checkAuth();
+        if (!username) return NextResponse.json({ success: false, error: 'Sesi tidak valid.' }, { status: 401 });
 
-        let rawData: any[] = [];
-        let isFullSync = false;
-
-        if (type === 'excel') {
-            if (!Array.isArray(data)) return NextResponse.json({ success: false, error: "Format data Excel tidak valid." }, { status: 400 });
-            rawData = data;
-        } else {
-            return NextResponse.json({ success: false, error: "Tipe impor tidak valid. Sinkronisasi absenku kini ditangani oleh Sync Runner." }, { status: 400 });
+        if (type !== 'excel' || !Array.isArray(data)) {
+            return NextResponse.json({ success: false, error: 'Format data Excel tidak valid.' }, { status: 400 });
         }
 
-        // Fetch existing leads for comparison
         const existingLeads = await prisma.lead.findMany({
-            where: { username, deletedAt: null }
+            where: { username, deletedAt: null },
         });
-        const existingMap = new Map();
-        existingLeads.forEach(l => existingMap.set(l.sourceId, l));
+        const existingBySourceId = new Map<string, (typeof existingLeads)[number]>();
+        const existingByNameMonth = new Map<string, (typeof existingLeads)[number]>();
+        existingLeads.forEach((l) => {
+            existingBySourceId.set(l.sourceId, l);
+            existingByNameMonth.set(`${l.namaPerusahaan.trim().toLowerCase()}::${l.bulan.trim()}`, l);
+        });
 
         const preview = {
             newRows: [] as any[],
             updateRows: [] as any[],
             missingIds: [] as string[],
             invalidRows: [] as any[],
-            totalIncoming: rawData.length
+            totalIncoming: data.length,
         };
 
-        const incomingSourceIds = new Set();
+        const incomingKeys = new Set<string>();
+        const defaultMonth = new Date().toISOString().slice(0, 7);
 
-        for (let i = 0; i < rawData.length; i++) {
-            const row = rawData[i];
-            
-            // Normalize Company Name & PIC
-            const nama = (row['Nama Perusahaan'] || '').toString().trim();
-            const pic = (row['PIC'] || '').toString().trim();
-            
+        for (let i = 0; i < data.length; i++) {
+            const row = data[i];
+            const nama = (row['Nama Perusahaan'] || row['namaPerusahaan'] || '').toString().trim();
+            const pic = (row['PIC'] || row['pic'] || '').toString().trim();
+            const bulan = (row['Bulan'] || row['bulan'] || defaultMonth).toString().trim();
+
             if (!nama) {
-                preview.invalidRows.push({ rowNumber: i + 1, reason: "Nama Perusahaan kosong." });
+                preview.invalidRows.push({ rowNumber: i + 1, reason: 'Nama Perusahaan kosong.' });
                 continue;
             }
 
-            const sourceId = crypto.createHash('md5').update(nama + pic).digest('hex');
-            
-            if (incomingSourceIds.has(sourceId)) {
-                preview.invalidRows.push({ rowNumber: i + 1, reason: `Duplikasi internal pada data masuk (Perusahaan: ${nama}, PIC: ${pic})` });
+            const nameMonthKey = `${nama.toLowerCase()}::${bulan}`;
+            if (incomingKeys.has(nameMonthKey)) {
+                preview.invalidRows.push({
+                    rowNumber: i + 1,
+                    reason: `Duplikasi internal pada data masuk (${nama} - ${bulan})`,
+                });
                 continue;
             }
-            incomingSourceIds.add(sourceId);
+            incomingKeys.add(nameMonthKey);
 
-            // Normalize Nilai Deal
-            let rawNilai = row['Nilai Deal'] || '';
+            let rawNilai = row['Nilai Deal'] ?? row['nilaiDeal'] ?? '';
             if (typeof rawNilai === 'number') rawNilai = rawNilai.toString();
-            const numericNilai = parseFloat(rawNilai.replace(/[^0-9]/g, '')) || 0;
+            const numericNilai = parseFloat(String(rawNilai).replace(/[^0-9]/g, '')) || 0;
+
+            const existing = existingByNameMonth.get(nameMonthKey);
+            const sourceId =
+                existing?.sourceId ||
+                crypto.createHash('md5').update(`${nama.toLowerCase()}::${bulan}`).digest('hex');
 
             const normalizedRow = {
+                existingId: existing?.id || null,
                 sourceId,
                 namaPerusahaan: nama,
-                pic: pic,
-                telepon: (row['Telepon'] || '').toString().trim(),
-                layanan: (row['Layanan'] || '').toString().trim(),
+                pic,
+                telepon: (row['Telepon'] || row['telepon'] || '').toString().trim(),
+                layanan: (row['Layanan'] || row['layanan'] || '').toString().trim(),
                 nilaiDeal: numericNilai,
-                tahapan: (row['Tahapan'] || '').toString().trim(),
-                bulan: (row['Bulan'] || '').toString().trim(),
-                updateTerakhir: (row['Update Terakhir'] || '').toString().trim()
+                tahapan: (row['Tahapan'] || row['tahapan'] || 'Leads').toString().trim(),
+                bulan,
+                email: (row['Email'] || row['email'] || '').toString().trim() || null,
+                catatan: (row['Catatan'] || row['catatan'] || '').toString().trim() || null,
+                updateTerakhir: (row['Update Terakhir'] || row['Last Updated'] || '').toString().trim(),
             };
 
-            const existing = existingMap.get(sourceId);
             if (existing) {
-                // Conflict Resolution Policy (Merge Rules):
-                // If user changed telepon in CRM, and incoming is empty, keep CRM's.
+                if (!normalizedRow.pic && existing.pic) normalizedRow.pic = existing.pic;
                 if (!normalizedRow.telepon && existing.telepon) normalizedRow.telepon = existing.telepon;
                 if (!normalizedRow.layanan && existing.layanan) normalizedRow.layanan = existing.layanan;
                 if (normalizedRow.nilaiDeal === 0 && existing.nilaiDeal > 0) normalizedRow.nilaiDeal = existing.nilaiDeal;
-                
-                // Track changes for preview
-                const changes = [];
-                if (existing.tahapan !== normalizedRow.tahapan) changes.push(`Tahapan: ${existing.tahapan} ➔ ${normalizedRow.tahapan}`);
-                if (existing.nilaiDeal !== normalizedRow.nilaiDeal) changes.push(`Nilai Deal: ${existing.nilaiDeal} ➔ ${normalizedRow.nilaiDeal}`);
+                if (!normalizedRow.email && existing.email) normalizedRow.email = existing.email;
+                if (!normalizedRow.catatan && existing.catatan) normalizedRow.catatan = existing.catatan;
+
+                const changes: string[] = [];
+                if (existing.tahapan !== normalizedRow.tahapan) {
+                    changes.push(`Tahapan: ${existing.tahapan} -> ${normalizedRow.tahapan}`);
+                }
+                if (existing.nilaiDeal !== normalizedRow.nilaiDeal) {
+                    changes.push(`Nilai Deal: ${existing.nilaiDeal} -> ${normalizedRow.nilaiDeal}`);
+                }
+                if (existing.pic !== normalizedRow.pic) {
+                    changes.push(`PIC: ${existing.pic || '-'} -> ${normalizedRow.pic}`);
+                }
 
                 preview.updateRows.push({ ...normalizedRow, _changes: changes });
             } else {
@@ -113,14 +120,7 @@ export async function POST(req: Request) {
             }
         }
 
-        if (isFullSync) {
-            preview.missingIds = existingLeads
-                .map(l => l.sourceId)
-                .filter(id => !incomingSourceIds.has(id));
-        }
-
         return NextResponse.json({ success: true, preview });
-
     } catch (error: any) {
         return NextResponse.json({ success: false, error: error.toString() }, { status: 500 });
     }

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Bot, X, Send, Minimize2 } from 'lucide-react';
+import { Bot, X, Send, Minimize2, Trash2 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import toast from 'react-hot-toast';
 
@@ -9,6 +9,7 @@ export default function FloatingCopilot() {
     const [messages, setMessages] = useState<any[]>([]);
     const [isGenerating, setIsGenerating] = useState(false);
     const chatEndRef = useRef<HTMLDivElement>(null);
+    const textareaRef = useRef<HTMLTextAreaElement>(null);
 
     useEffect(() => {
         if (isOpen && messages.length === 0) {
@@ -60,6 +61,7 @@ export default function FloatingCopilot() {
         setMessages(newHistory);
         fetch('/api/meta-history', { method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ history: newHistory }) });
         setInputText("");
+        if (textareaRef.current) textareaRef.current.style.height = 'auto';
         setIsGenerating(true);
 
         const validHistory = [...newHistory];
@@ -93,8 +95,16 @@ export default function FloatingCopilot() {
             }
         } catch (e) {
             console.error(e);
+            toast.error("Kesalahan jaringan saat menghubungi AI.");
         }
         setIsGenerating(false);
+    };
+
+    const handleResetChat = () => {
+        const initial = [{ id: Date.now().toString(), role: 'model', text: 'Halo! Saya Absenku AI. Riwayat chat telah direset. Ada yang bisa saya bantu?', timestamp: Date.now() }];
+        setMessages(initial);
+        fetch('/api/meta-history', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ history: initial }) }).catch(console.error);
+        toast.success('Riwayat chat direset');
     };
 
     return (
@@ -108,6 +118,9 @@ export default function FloatingCopilot() {
                             <span className="font-semibold text-sm">Absenku AI</span>
                         </div>
                         <div className="flex items-center gap-1">
+                            <button onClick={handleResetChat} className="p-1.5 hover:bg-white/20 rounded transition" title="Reset Chat" aria-label="Reset Chat">
+                                <Trash2 size={16} />
+                            </button>
                             <button onClick={() => setIsOpen(false)} className="p-1.5 hover:bg-white/20 rounded transition" aria-label="Minimize">
                                 <Minimize2 size={18} />
                             </button>
@@ -139,6 +152,7 @@ export default function FloatingCopilot() {
                     <div className="p-3 bg-white dark:bg-slate-900 border-t border-gray-200 dark:border-slate-800">
                         <div className="flex gap-2 items-end">
                             <textarea 
+                                ref={textareaRef}
                                 value={inputText}
                                 onChange={e => {
                                     setInputText(e.target.value);

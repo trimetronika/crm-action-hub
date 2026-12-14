@@ -2,11 +2,12 @@
 
 import React, { useState, useEffect, useRef, Suspense, useLayoutEffect } from 'react';
 import { useSearchParams, useRouter } from 'next/navigation';
-import { Send, User, Bot, Clock, CheckCheck, FileText, ArrowLeft, MoreVertical, Building2, Search, MessageSquarePlus, X, Filter } from 'lucide-react';
+import { Send, User, Bot, Clock, CheckCheck, FileText, ArrowLeft, MoreVertical, Building2, Search, MessageSquarePlus, X, Filter, Trash2, History, Sparkles } from 'lucide-react';
 import { toast, Toaster } from 'react-hot-toast';
 import { Lead } from '../components/types';
 import ReactMarkdown from 'react-markdown';
 import { useLeads } from '../context/LeadsContext';
+import LeadContextPanel, { KanbanActivityItem } from '../components/LeadContextPanel';
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
@@ -37,6 +38,14 @@ function CopilotContent() {
     const [messages, setMessages] = useState<ChatMessage[]>([]);
     const [inputText, setInputText] = useState("");
     const [isGenerating, setIsGenerating] = useState(false);
+    const [isGeneratingDoc, setIsGeneratingDoc] = useState(false);
+
+    // Per-lead Kanban Activity Context state
+    const [activities, setActivities] = useState<KanbanActivityItem[]>([]);
+    const [activitiesSyncedAt, setActivitiesSyncedAt] = useState<string | null>(null);
+    const [hasAbsenkuId, setHasAbsenkuId] = useState(false);
+    const [activitiesLoading, setActivitiesLoading] = useState(false);
+    const [showContextPanel, setShowContextPanel] = useState(true);
     
     // Contacts Modal state
     const [showNewChat, setShowNewChat] = useState(false);
@@ -45,6 +54,7 @@ function CopilotContent() {
     const [contactMonth, setContactMonth] = useState("All");
     
     const messagesContainerRef = useRef<HTMLDivElement>(null);
+    const textareaRef = useRef<HTMLTextAreaElement>(null);
 
     const [inboxSearch, setInboxSearch] = useState("");
 
@@ -78,8 +88,65 @@ function CopilotContent() {
         item.lead['Nama Perusahaan'].toLowerCase().includes(inboxSearch.toLowerCase())
     );
 
+    const loadLeadActivities = async (leadId: string, force: boolean = false) => {
+        setActivitiesLoading(true);
+        try {
+            if (!force) {
+                // Step 1: Instant cache read from SQLite (<10ms)
+                const cacheRes = await fetch(`/api/leads/${encodeURIComponent(leadId)}/activities`, { cache: 'no-store' });
+                if (cacheRes.ok) {
+                    const cacheData = await cacheRes.json();
+                    setActivities(cacheData.activities || []);
+                    setActivitiesSyncedAt(cacheData.syncedAt || null);
+                    setHasAbsenkuId(Boolean(cacheData.hasAbsenkuId));
+                    if (!cacheData.isStale || !cacheData.hasAbsenkuId) {
+                        setActivitiesLoading(false);
+                        return;
+                    }
+                }
+            }
+
+            // Step 2: Background/forced live refresh from apps.absenku.com
+            const syncRes = await fetch(`/api/leads/${encodeURIComponent(leadId)}/activities`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ force }),
+            });
+            const syncData = await syncRes.json();
+
+            if (Array.isArray(syncData.activities)) {
+                setActivities(syncData.activities);
+            }
+            if (syncData.syncedAt !== undefined) {
+                setActivitiesSyncedAt(syncData.syncedAt);
+            }
+            if (syncData.hasAbsenkuId !== undefined) {
+                setHasAbsenkuId(Boolean(syncData.hasAbsenkuId));
+            }
+            if (syncData.email) {
+                setActiveLead(prev => (prev && prev.id === leadId && !prev.Email ? { ...prev, Email: syncData.email } : prev));
+                setLeads(prev => prev.map(l => (l.id === leadId && !l.Email ? { ...l, Email: syncData.email } : l)));
+            }
+
+            if (force) {
+                if (syncRes.ok && syncData.success) {
+                    toast.success(`Riwayat Kanban diperbarui (${syncData.activities?.length || 0} aktivitas)`);
+                } else {
+                    toast.error(syncData.error || 'Gagal menyegarkan riwayat aktivitas');
+                }
+            }
+        } catch {
+            if (force) toast.error('Gagal terhubung ke server untuk menarik riwayat');
+        } finally {
+            setActivitiesLoading(false);
+        }
+    };
+
     const handleSelectLead = (lead: Lead | null) => {
         setActiveLead(lead);
+        setActivities([]);
+        setActivitiesSyncedAt(null);
+        setHasAbsenkuId(false);
         if (lead && lead.id === 'META_AI') {
             fetch('/api/meta-history?t=' + Date.now(), { cache: 'no-store' })
                 .then(res => res.json())
@@ -105,6 +172,9 @@ function CopilotContent() {
 
         if (lead && lead.id) {
             sessionStorage.setItem('crm_copilot_activeLead', lead.id);
+            if (lead.id !== 'META_AI') {
+                loadLeadActivities(lead.id, false);
+            }
         }
     };
 
@@ -190,19 +260,23 @@ function CopilotContent() {
         prevRoomIdRef.current = activeLead?.id;
     }, [messages, activeLead]);
 
-    const handleSend = async () => {
-        if (!inputText.trim() || !activeLead) return;
+    const handleSend = async (overrideText?: string) => {
+        const textToSend = (overrideText !== undefined ? overrideText : inputText).trim();
+        if (!textToSend || !activeLead) return;
 
         const userMsg: ChatMessage = {
             id: Date.now().toString(),
             role: 'user',
-            text: inputText,
+            text: textToSend,
             timestamp: Date.now()
         };
 
         const newMessages = [...messages, userMsg];
         setMessages(newMessages);
         setInputText("");
+        if (textareaRef.current) {
+            textareaRef.current.style.height = 'auto';
+        }
         setIsGenerating(true);
         saveHistory(newMessages);
 
@@ -238,7 +312,7 @@ function CopilotContent() {
                 body: JSON.stringify({
                     action: 'chat',
                     leadData: activeLead,
-                    message: inputText,
+                    message: textToSend,
                     history: apiHistory.slice(0, -1)
                 })
             });
@@ -292,6 +366,49 @@ function CopilotContent() {
         const url = `https://wa.me/${phone}?text=${encodeURIComponent(text)}`;
         window.open(url, '_blank');
         updateMessageStatus(msgId, 'OPENED_WA');
+    };
+
+    const handleGenerateDoc = async () => {
+        if (!activeLead || activeLead.id === 'META_AI') return;
+        setIsGeneratingDoc(true);
+        const loadingToast = toast.loading('Membuat dokumen SPH (.docx)...');
+        try {
+            const res = await fetch('/api/generate-doc', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ leadData: activeLead })
+            });
+            const data = await res.json();
+            if (res.ok && data.success && data.url) {
+                toast.success('Dokumen SPH siap diunduh!', { id: loadingToast });
+                window.open(`/api/download?id=${encodeURIComponent(data.url)}`, '_blank');
+            } else {
+                toast.error(data.error || 'Gagal membuat dokumen SPH', { id: loadingToast });
+            }
+        } catch {
+            toast.error('Kesalahan jaringan saat membuat dokumen SPH', { id: loadingToast });
+        } finally {
+            setIsGeneratingDoc(false);
+        }
+    };
+
+    const handleResetChat = () => {
+        if (!activeLead) return;
+        if (activeLead.id === 'META_AI') {
+            const initial: ChatMessage[] = [{
+                id: Date.now().toString(),
+                role: 'model',
+                text: 'Halo! Saya Absenku AI. Riwayat obrolan telah direset. Ada yang bisa saya bantu?',
+                timestamp: Date.now()
+            }];
+            setMessages(initial);
+            saveHistory(initial);
+            toast.success('Riwayat Absenku AI direset');
+        } else {
+            setMessages([]);
+            saveHistory([]);
+            toast.success('Riwayat obrolan prospek dibersihkan');
+        }
     };
 
     // Contacts Filter logic
@@ -400,9 +517,9 @@ function CopilotContent() {
                                 ) : (
                                     filteredInbox.map((item, index) => (
                                         <button
-                                            key={`inbox-${item.lead['Nama Perusahaan']}-${index}`}
+                                            key={`inbox-${item.lead.id || item.lead['Nama Perusahaan']}-${index}`}
                                             onClick={() => handleSelectLead(item.lead)}
-                                            className={`w-full text-left p-3.5 border-b border-gray-100 dark:border-slate-800/50 hover:bg-gray-50 dark:hover:bg-slate-800/80 transition ${activeLead?.['Nama Perusahaan'] === item.lead['Nama Perusahaan'] ? 'bg-blue-50/50 dark:bg-blue-900/20' : ''}`}
+                                            className={`w-full text-left p-3.5 border-b border-gray-100 dark:border-slate-800/50 hover:bg-gray-50 dark:hover:bg-slate-800/80 transition ${activeLead?.id === item.lead.id ? 'bg-blue-50/50 dark:bg-blue-900/20' : ''}`}
                                         >
                                             <div className="flex justify-between items-baseline mb-1">
                                                 <div className={`truncate pr-2 flex-1 ${item.draftCount > 0 ? 'font-bold text-gray-900 dark:text-white' : 'font-semibold text-gray-800 dark:text-slate-200'}`}>{item.lead['Nama Perusahaan']}</div>
@@ -528,11 +645,50 @@ function CopilotContent() {
                                         </div>
                                     </div>
                                 </div>
-                                {activeLead.id !== 'META_AI' && (
-                                    <div className="text-sm font-bold text-gray-700 dark:text-slate-300 tabular-nums hidden sm:block">
-                                        {activeLead['Nilai Deal'] ? `Rp ${Number(activeLead['Nilai Deal']).toLocaleString('id-ID')}` : '-'}
-                                    </div>
-                                )}
+                                <div className="flex items-center gap-2">
+                                    {activeLead.id !== 'META_AI' && (
+                                        <>
+                                            <div className="text-sm font-bold text-gray-700 dark:text-slate-300 tabular-nums hidden sm:block mr-2">
+                                                {activeLead['Nilai Deal'] ? `Rp ${Number(activeLead['Nilai Deal']).toLocaleString('id-ID')}` : '-'}
+                                            </div>
+                                            <button
+                                                type="button"
+                                                onClick={() => setShowContextPanel(prev => !prev)}
+                                                title="Tampilkan / Sembunyikan Riwayat Aktivitas Kanban"
+                                                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border transition ${
+                                                    showContextPanel
+                                                        ? 'bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-900/40 dark:text-indigo-300 dark:border-indigo-800'
+                                                        : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700'
+                                                }`}
+                                            >
+                                                <History size={14} />
+                                                <span className="hidden sm:inline">Riwayat</span>
+                                                <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-indigo-600 text-white tabular-nums">
+                                                    {activities.length}
+                                                </span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={handleGenerateDoc}
+                                                disabled={isGeneratingDoc}
+                                                title="Buat & Unduh Dokumen SPH (.docx)"
+                                                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-900/30 hover:bg-blue-100 dark:hover:bg-blue-900/50 border border-blue-200 dark:border-blue-800 rounded-lg transition disabled:opacity-50"
+                                            >
+                                                <FileText size={14} />
+                                                <span className="hidden sm:inline">{isGeneratingDoc ? 'Membuat...' : 'Buat SPH'}</span>
+                                            </button>
+                                        </>
+                                    )}
+                                    <button
+                                        type="button"
+                                        onClick={handleResetChat}
+                                        title="Reset Riwayat Obrolan"
+                                        aria-label="Reset Riwayat Obrolan"
+                                        className="p-2 text-gray-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-lg transition"
+                                    >
+                                        <Trash2 size={16} />
+                                    </button>
+                                </div>
                             </div>
 
                             {/* Chat Messages */}
@@ -619,10 +775,35 @@ function CopilotContent() {
                                 )}
                             </div>
 
-                            {/* Chat Input */}
-                            <div className="p-4 bg-white dark:bg-slate-900 border-t border-gray-200 dark:border-slate-800 transition-colors flex justify-center">
+                            {/* Chat Input + Quick Context Prompts */}
+                            <div className="p-4 bg-white dark:bg-slate-900 border-t border-gray-200 dark:border-slate-800 transition-colors flex flex-col items-center gap-2.5">
+                                {activeLead.id !== 'META_AI' && (
+                                    <div className="w-full max-w-4xl flex items-center gap-2 overflow-x-auto pb-0.5">
+                                        <Sparkles size={13} className="text-blue-500 shrink-0" />
+                                        {[
+                                            'Buatkan draf WA follow-up yang nyambung dengan aktivitas terakhir lead ini',
+                                            'Ringkas histori aktivitas lead ini dan sarankan strategi next step terbaik',
+                                            'Buatkan draf WA halus untuk menanyakan progres penawaran/keputusan',
+                                        ].map((promptText, idx) => (
+                                            <button
+                                                key={idx}
+                                                type="button"
+                                                disabled={isGenerating}
+                                                onClick={() => handleSend(promptText)}
+                                                className="px-3 py-1 text-[11px] font-medium whitespace-nowrap rounded-full border border-blue-200 dark:border-blue-800/70 bg-blue-50/70 dark:bg-blue-900/20 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/40 transition disabled:opacity-50"
+                                            >
+                                                {idx === 0
+                                                    ? 'Follow-up dari aktivitas terakhir'
+                                                    : idx === 1
+                                                        ? 'Ringkas histori & next step'
+                                                        : 'Tanyakan progres penawaran'}
+                                            </button>
+                                        ))}
+                                    </div>
+                                )}
                                 <div className="w-full max-w-4xl flex items-end gap-2">
                                     <textarea 
+                                        ref={textareaRef}
                                         value={inputText}
                                         onChange={e => {
                                             setInputText(e.target.value);
@@ -641,11 +822,7 @@ function CopilotContent() {
                                         style={{ minHeight: '44px', maxHeight: '120px' }}
                                     />
                                     <button 
-                                        onClick={() => {
-                                            handleSend();
-                                            const ta = document.querySelector('textarea');
-                                            if (ta) ta.style.height = 'auto';
-                                        }}
+                                        onClick={() => handleSend()}
                                         disabled={isGenerating || !inputText.trim()}
                                         className="shrink-0 w-11 h-11 bg-blue-600 hover:bg-blue-700 disabled:bg-gray-400 dark:disabled:bg-slate-700 text-white rounded-xl flex items-center justify-center transition shadow-sm"
                                     >
@@ -662,6 +839,23 @@ function CopilotContent() {
                         </div>
                     )}
                 </div>
+
+                {/* Right Context & Kanban Activity Timeline Panel */}
+                {activeLead && activeLead.id !== 'META_AI' && showContextPanel && (
+                    <div className="fixed inset-0 z-40 xl:static xl:z-auto flex justify-end bg-black/40 xl:bg-transparent">
+                        <div className="w-full max-w-sm xl:w-auto h-full">
+                            <LeadContextPanel
+                                lead={activeLead}
+                                activities={activities}
+                                syncedAt={activitiesSyncedAt}
+                                hasAbsenkuId={hasAbsenkuId}
+                                isLoading={activitiesLoading}
+                                onRefresh={() => activeLead.id && loadLeadActivities(activeLead.id, true)}
+                                onClose={() => setShowContextPanel(false)}
+                            />
+                        </div>
+                    </div>
+                )}
             </div>
         </>
     );
